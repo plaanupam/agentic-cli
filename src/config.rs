@@ -29,6 +29,7 @@ pub struct LlmConfig {
 pub struct GmailConfig {
     pub client_secret_path: String,
     pub redirect_port: u16,
+    pub api_base_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +77,7 @@ impl Default for GmailConfig {
         Self {
             client_secret_path: "~/.config/agentic-cli/client_secret.json".into(),
             redirect_port: 8765,
+            api_base_url: "https://gmail.googleapis.com".into(),
         }
     }
 }
