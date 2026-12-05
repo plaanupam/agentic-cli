@@ -5,13 +5,16 @@ use std::io::{self, Stdout};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
@@ -26,6 +29,7 @@ use crate::storage::DailySummaryRow;
 use crate::summary::{self, SummaryOutcome};
 use crate::tools::gmail::GmailClient;
 use crate::util::truncate_chars;
+use panes::CategoryTarget;
 
 struct AgentRow {
     id: String,
@@ -60,6 +64,15 @@ enum SummaryUpdate {
     Failed(String),
 }
 
+#[derive(Default)]
+struct UiHitboxes {
+    agents_area: Rect,
+    summary_area: Option<Rect>,
+    inspector_area: Rect,
+    input_area: Rect,
+    summary_targets: Vec<CategoryTarget>,
+}
+
 struct UiState {
     session_id: String,
     model: String,
@@ -68,6 +81,7 @@ struct UiState {
     traces: Vec<TraceLine>,
     scroll: usize,
     summaries: Vec<DailySummaryRow>,
+    selected_category: Option<String>,
     summary_scroll: usize,
     summary_loading: bool,
     summary_status: Option<String>,
@@ -77,6 +91,7 @@ struct UiState {
     pending: VecDeque<ApprovalTicket>,
     modal: ModalMode,
     modal_error: String,
+    hitboxes: UiHitboxes,
     tick: u64,
 }
 
@@ -102,6 +117,7 @@ pub async fn run_with_approvals(
         traces: Vec::new(),
         scroll: 0,
         summaries: cached_summaries,
+        selected_category: None,
         summary_scroll: 0,
         summary_loading: false,
         summary_status: None,
@@ -111,6 +127,7 @@ pub async fn run_with_approvals(
         pending: VecDeque::new(),
         modal: ModalMode::Decide,
         modal_error: String::new(),
+        hitboxes: UiHitboxes::default(),
         tick: 0,
     };
     state.push_trace(
@@ -152,14 +169,18 @@ pub async fn run_with_approvals(
                 }
             }
         }
-        terminal.draw(|frame| draw(frame, &state))?;
+        terminal.draw(|frame| draw(frame, &mut state))?;
         if event::poll(Duration::from_millis(0))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press
-                    && handle_key(&mut state, key, &deps, &gmail, &summary_tx)
-                {
-                    break;
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if handle_key(&mut state, key, &deps, &gmail, &summary_tx) {
+                        break;
+                    }
                 }
+                Event::Mouse(mouse) => {
+                    handle_mouse(&mut state, mouse);
+                }
+                _ => {}
             }
         } else {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -284,6 +305,29 @@ fn handle_key(
             Focus::DailySummary => state.summary_scroll = state.summary_scroll.saturating_add(10),
             _ => state.scroll = state.scroll.saturating_sub(10),
         },
+        KeyCode::Left if matches!(state.focus, Focus::DailySummary) => {
+            cycle_category_filter(state, -1);
+        }
+        KeyCode::Right if matches!(state.focus, Focus::DailySummary) => {
+            cycle_category_filter(state, 1);
+        }
+        KeyCode::Char('h') if matches!(state.focus, Focus::DailySummary) => {
+            cycle_category_filter(state, -1);
+        }
+        KeyCode::Char('l') if matches!(state.focus, Focus::DailySummary) => {
+            cycle_category_filter(state, 1);
+        }
+        KeyCode::Char('0') | KeyCode::Char('a') if matches!(state.focus, Focus::DailySummary) => {
+            state.selected_category = None;
+            state.summary_scroll = 0;
+        }
+        KeyCode::Char(d @ '1'..='9') if matches!(state.focus, Focus::DailySummary) => {
+            let idx = (d as usize) - ('1' as usize);
+            let categories = summary::collect_categories(&state.summaries);
+            if let Some((name, _)) = categories.get(idx) {
+                toggle_category_filter(state, Some(name.clone()));
+            }
+        }
         KeyCode::Enter if matches!(state.focus, Focus::Input) => submit_goal(state, deps),
         KeyCode::Backspace if matches!(state.focus, Focus::Input) => {
             state.input.pop();
@@ -303,6 +347,118 @@ fn handle_key(
         _ => {}
     }
     false
+}
+
+fn handle_mouse(state: &mut UiState, mouse: MouseEvent) {
+    if !state.pending.is_empty() {
+        return;
+    }
+    let pos = Position::new(mouse.column, mouse.row);
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            for target in &state.hitboxes.summary_targets {
+                if target.rect.contains(pos) {
+                    let chosen = target.category.clone();
+                    toggle_category_filter(state, chosen);
+                    state.focus = Focus::DailySummary;
+                    return;
+                }
+            }
+            if state.hitboxes.agents_area.contains(pos) {
+                state.focus = Focus::Agents;
+                let inner_y = state.hitboxes.agents_area.y.saturating_add(1);
+                if mouse.row >= inner_y {
+                    let row_idx = (mouse.row - inner_y) as usize;
+                    if row_idx < state.agents.len() {
+                        state.selected = row_idx;
+                    }
+                }
+            } else if state
+                .hitboxes
+                .summary_area
+                .map(|area| area.contains(pos))
+                .unwrap_or(false)
+            {
+                state.focus = Focus::DailySummary;
+            } else if state.hitboxes.inspector_area.contains(pos) {
+                state.focus = Focus::Inspector;
+            } else if state.hitboxes.input_area.contains(pos) {
+                state.focus = Focus::Input;
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if state
+                .hitboxes
+                .summary_area
+                .map(|area| area.contains(pos))
+                .unwrap_or(false)
+            {
+                state.summary_scroll = state.summary_scroll.saturating_sub(2);
+            } else if state.hitboxes.inspector_area.contains(pos) {
+                state.scroll = state.scroll.saturating_add(2);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if state
+                .hitboxes
+                .summary_area
+                .map(|area| area.contains(pos))
+                .unwrap_or(false)
+            {
+                state.summary_scroll = state.summary_scroll.saturating_add(2);
+            } else if state.hitboxes.inspector_area.contains(pos) {
+                state.scroll = state.scroll.saturating_sub(2);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn toggle_category_filter(state: &mut UiState, category: Option<String>) {
+    match category {
+        None => state.selected_category = None,
+        Some(cat) => {
+            let already = state
+                .selected_category
+                .as_deref()
+                .map(|current| current.eq_ignore_ascii_case(&cat))
+                .unwrap_or(false);
+            if already {
+                state.selected_category = None;
+            } else {
+                state.selected_category = Some(cat);
+            }
+        }
+    }
+    state.summary_scroll = 0;
+}
+
+fn cycle_category_filter(state: &mut UiState, delta: isize) {
+    let categories = summary::collect_categories(&state.summaries);
+    if categories.is_empty() {
+        state.selected_category = None;
+        return;
+    }
+    let mut options: Vec<Option<String>> = Vec::with_capacity(categories.len() + 1);
+    options.push(None);
+    for (name, _) in categories {
+        options.push(Some(name));
+    }
+    let current = match &state.selected_category {
+        None => 0,
+        Some(sel) => options
+            .iter()
+            .position(|opt| {
+                opt.as_deref()
+                    .map(|name| name.eq_ignore_ascii_case(sel))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(0),
+    };
+    let len = options.len() as isize;
+    let next = (current as isize + delta).rem_euclid(len) as usize;
+    state.selected_category = options[next].clone();
+    state.summary_scroll = 0;
 }
 
 fn handle_modal_key(state: &mut UiState, key: KeyEvent) -> bool {
@@ -514,7 +670,7 @@ impl UiState {
     }
 }
 
-fn draw(frame: &mut Frame, state: &UiState) {
+fn draw(frame: &mut Frame, state: &mut UiState) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -527,6 +683,8 @@ fn draw(frame: &mut Frame, state: &UiState) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(outer[0]);
+    state.hitboxes.agents_area = body[0];
+    state.hitboxes.input_area = outer[1];
     panes::render_agent_tree(
         frame,
         body[0],
@@ -539,18 +697,22 @@ fn draw(frame: &mut Frame, state: &UiState) {
     if state.show_summary {
         let right = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
             .split(body[1]);
-        panes::render_daily_summary(
+        state.hitboxes.summary_area = Some(right[0]);
+        state.hitboxes.inspector_area = right[1];
+        let summary_hits = panes::render_daily_summary(
             frame,
             right[0],
             &state.summaries,
+            state.selected_category.as_deref(),
             state.summary_scroll,
             state.summary_loading,
             state.summary_status.as_deref(),
             state.tick,
             matches!(state.focus, Focus::DailySummary),
         );
+        state.hitboxes.summary_targets = summary_hits.targets;
         panes::render_inspector(
             frame,
             right[1],
@@ -561,6 +723,9 @@ fn draw(frame: &mut Frame, state: &UiState) {
             &state.model,
         );
     } else {
+        state.hitboxes.summary_area = None;
+        state.hitboxes.summary_targets.clear();
+        state.hitboxes.inspector_area = body[1];
         panes::render_inspector(
             frame,
             body[1],
@@ -583,7 +748,7 @@ fn draw(frame: &mut Frame, state: &UiState) {
     );
     frame.render_widget(input, outer[1]);
     let help = if state.pending.is_empty() {
-        "Tab focus   Enter run   Up/Down scroll   r refresh summary   d toggle summary   y/e/n approve   q quit"
+        "Tab focus   Click/Left/Right filter category   Up/Down scroll   r refresh   d toggle   q quit"
     } else {
         "approval waiting: y approve   e edit JSON   n reject with a reason   Ctrl-S saves an edit"
     };
@@ -647,7 +812,7 @@ fn short_id(id: &str) -> &str {
 fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     Ok(Terminal::new(backend)?)
 }
@@ -657,6 +822,6 @@ struct TermGuard;
 impl Drop for TermGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
     }
 }

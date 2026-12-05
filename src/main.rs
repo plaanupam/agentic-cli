@@ -76,6 +76,9 @@ enum Command {
         /// Number of recent days to list.
         #[arg(long, default_value_t = 7)]
         days: usize,
+        /// Filter emails to a specific category (for example Urgent, Action, Finance, Work).
+        #[arg(long)]
+        category: Option<String>,
     },
 }
 
@@ -192,9 +195,13 @@ async fn main() -> anyhow::Result<()> {
                     let services = Services::boot(loaded)?;
                     replay(&services.store, session_id.as_deref())?;
                 }
-                Command::Summary { refresh, days } => {
+                Command::Summary {
+                    refresh,
+                    days,
+                    category,
+                } => {
                     let services = Services::boot(loaded)?;
-                    run_summary(&services, refresh, days).await?;
+                    run_summary(&services, refresh, days, category.as_deref()).await?;
                 }
                 Command::Run { goal } => {
                     let services = Services::boot(loaded)?;
@@ -227,7 +234,12 @@ async fn run_tui(services: Services) -> anyhow::Result<()> {
     tui::run_with_approvals(deps, gmail, model, approval_rx, ui_rx).await
 }
 
-async fn run_summary(services: &Services, refresh: bool, days: usize) -> anyhow::Result<()> {
+async fn run_summary(
+    services: &Services,
+    refresh: bool,
+    days: usize,
+    category: Option<&str>,
+) -> anyhow::Result<()> {
     if refresh {
         let date = summary::today_date();
         let outcome = summary::refresh_daily_summary(
@@ -247,18 +259,38 @@ async fn run_summary(services: &Services, refresh: bool, days: usize) -> anyhow:
         println!("No daily summaries saved yet. Run `agentic-cli summary --refresh` to generate today's summary.");
         return Ok(());
     }
-    for (idx, row) in rows.iter().enumerate() {
-        if idx > 0 {
+    let mut printed = 0usize;
+    for row in &rows {
+        let grouped = summary::group_emails_by_category(&row.emails, category);
+        if category.is_some() && grouped.is_empty() {
+            continue;
+        }
+        if printed > 0 {
             println!();
         }
+        printed += 1;
         println!(
             "=== {} ({} emails, {} unread) ===",
             row.date, row.email_count, row.unread_count
         );
-        println!("{}", row.summary);
-        for email in &row.emails {
-            let tag = if email.unread { "[UNREAD]" } else { "[READ]  " };
-            println!("  {tag} {} — {}", summary::short_sender(&email.from), email.subject);
+        if category.is_none() {
+            println!("{}", row.summary);
+        }
+        for (cat_name, items) in grouped {
+            println!("  [{cat_name}] ({})", items.len());
+            for email in items {
+                let tag = if email.unread { "[UNREAD]" } else { "[READ]  " };
+                println!(
+                    "    {tag} {} — {}",
+                    summary::short_sender(&email.from),
+                    email.subject
+                );
+            }
+        }
+    }
+    if printed == 0 {
+        if let Some(cat) = category {
+            println!("No emails found in category \"{cat}\".");
         }
     }
     Ok(())
