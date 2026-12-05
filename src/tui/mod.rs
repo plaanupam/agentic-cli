@@ -2,6 +2,7 @@ mod panes;
 
 use std::collections::VecDeque;
 use std::io::{self, Stdout};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -21,6 +22,9 @@ use crate::agent::events::{AgentEvent, AgentStatus, ApprovalTicket};
 use crate::agent::supervisor;
 use crate::agent::RuntimeDeps;
 use crate::policy::ApprovalDecision;
+use crate::storage::DailySummaryRow;
+use crate::summary::{self, SummaryOutcome};
+use crate::tools::gmail::GmailClient;
 use crate::util::truncate_chars;
 
 struct AgentRow {
@@ -40,6 +44,7 @@ struct TraceLine {
 
 enum Focus {
     Agents,
+    DailySummary,
     Inspector,
     Input,
 }
@@ -50,6 +55,11 @@ enum ModalMode {
     Reject(String),
 }
 
+enum SummaryUpdate {
+    Loaded(SummaryOutcome),
+    Failed(String),
+}
+
 struct UiState {
     session_id: String,
     model: String,
@@ -57,6 +67,11 @@ struct UiState {
     selected: usize,
     traces: Vec<TraceLine>,
     scroll: usize,
+    summaries: Vec<DailySummaryRow>,
+    summary_scroll: usize,
+    summary_loading: bool,
+    summary_status: Option<String>,
+    show_summary: bool,
     focus: Focus,
     input: String,
     pending: VecDeque<ApprovalTicket>,
@@ -67,6 +82,7 @@ struct UiState {
 
 pub async fn run_with_approvals(
     deps: RuntimeDeps,
+    gmail: Arc<GmailClient>,
     model: String,
     mut approval_rx: mpsc::UnboundedReceiver<ApprovalTicket>,
     mut ui_rx: broadcast::Receiver<AgentEvent>,
@@ -76,6 +92,8 @@ pub async fn run_with_approvals(
     }
     let _guard = TermGuard;
     let mut terminal = setup_terminal()?;
+    let cached_summaries = deps.store.recent_daily_summaries(14).unwrap_or_default();
+    let (summary_tx, mut summary_rx) = mpsc::unbounded_channel();
     let mut state = UiState {
         session_id: deps.session_id.clone(),
         model,
@@ -83,6 +101,11 @@ pub async fn run_with_approvals(
         selected: 0,
         traces: Vec::new(),
         scroll: 0,
+        summaries: cached_summaries,
+        summary_scroll: 0,
+        summary_loading: false,
+        summary_status: None,
+        show_summary: true,
         focus: Focus::Input,
         input: String::new(),
         pending: VecDeque::new(),
@@ -98,6 +121,7 @@ pub async fn run_with_approvals(
             state.session_id
         ),
     );
+    trigger_summary_refresh(&mut state, &deps, &gmail, &summary_tx);
 
     loop {
         loop {
@@ -111,10 +135,29 @@ pub async fn run_with_approvals(
         while let Ok(ticket) = approval_rx.try_recv() {
             state.pending.push_back(ticket);
         }
+        while let Ok(update) = summary_rx.try_recv() {
+            state.summary_loading = false;
+            match update {
+                SummaryUpdate::Loaded(outcome) => {
+                    state.summary_status = outcome.warning;
+                    if let Ok(rows) = deps.store.recent_daily_summaries(14) {
+                        state.summaries = rows;
+                    } else {
+                        state.upsert_local_summary(outcome.summary);
+                    }
+                    state.summary_scroll = 0;
+                }
+                SummaryUpdate::Failed(err) => {
+                    state.summary_status = Some(err);
+                }
+            }
+        }
         terminal.draw(|frame| draw(frame, &state))?;
         if event::poll(Duration::from_millis(0))? {
             if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && handle_key(&mut state, key, &deps) {
+                if key.kind == KeyEventKind::Press
+                    && handle_key(&mut state, key, &deps, &gmail, &summary_tx)
+                {
                     break;
                 }
             }
@@ -132,7 +175,47 @@ pub async fn run_with_approvals(
     Ok(())
 }
 
-fn handle_key(state: &mut UiState, key: KeyEvent, deps: &RuntimeDeps) -> bool {
+fn trigger_summary_refresh(
+    state: &mut UiState,
+    deps: &RuntimeDeps,
+    gmail: &Arc<GmailClient>,
+    summary_tx: &mpsc::UnboundedSender<SummaryUpdate>,
+) {
+    if state.summary_loading {
+        return;
+    }
+    state.summary_loading = true;
+    state.summary_status = None;
+    let gmail = Arc::clone(gmail);
+    let llm = Arc::clone(&deps.llm);
+    let store = Arc::clone(&deps.store);
+    let model = deps.config.llm.worker_model.clone();
+    let tx = summary_tx.clone();
+    let date = summary::today_date();
+    tokio::spawn(async move {
+        let update = match summary::refresh_daily_summary(
+            gmail.as_ref(),
+            llm.as_ref(),
+            &model,
+            store.as_ref(),
+            &date,
+        )
+        .await
+        {
+            Ok(outcome) => SummaryUpdate::Loaded(outcome),
+            Err(err) => SummaryUpdate::Failed(err.to_string()),
+        };
+        let _ = tx.send(update);
+    });
+}
+
+fn handle_key(
+    state: &mut UiState,
+    key: KeyEvent,
+    deps: &RuntimeDeps,
+    gmail: &Arc<GmailClient>,
+    summary_tx: &mpsc::UnboundedSender<SummaryUpdate>,
+) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl && matches!(key.code, KeyCode::Char('c')) {
         return true;
@@ -140,12 +223,37 @@ fn handle_key(state: &mut UiState, key: KeyEvent, deps: &RuntimeDeps) -> bool {
     if !state.pending.is_empty() {
         return handle_modal_key(state, key);
     }
+    if ctrl && matches!(key.code, KeyCode::Char('r')) {
+        trigger_summary_refresh(state, deps, gmail, summary_tx);
+        return false;
+    }
     match key.code {
         KeyCode::Tab => {
             state.focus = match state.focus {
-                Focus::Agents => Focus::Inspector,
+                Focus::Agents => {
+                    if state.show_summary {
+                        Focus::DailySummary
+                    } else {
+                        Focus::Inspector
+                    }
+                }
+                Focus::DailySummary => Focus::Inspector,
                 Focus::Inspector => Focus::Input,
                 Focus::Input => Focus::Agents,
+            };
+        }
+        KeyCode::BackTab => {
+            state.focus = match state.focus {
+                Focus::Agents => Focus::Input,
+                Focus::DailySummary => Focus::Agents,
+                Focus::Inspector => {
+                    if state.show_summary {
+                        Focus::DailySummary
+                    } else {
+                        Focus::Agents
+                    }
+                }
+                Focus::Input => Focus::Inspector,
             };
         }
         KeyCode::Up => match state.focus {
@@ -154,6 +262,7 @@ fn handle_key(state: &mut UiState, key: KeyEvent, deps: &RuntimeDeps) -> bool {
                     state.selected -= 1;
                 }
             }
+            Focus::DailySummary => state.summary_scroll = state.summary_scroll.saturating_sub(1),
             Focus::Inspector => state.scroll = state.scroll.saturating_add(1),
             Focus::Input => {}
         },
@@ -163,17 +272,33 @@ fn handle_key(state: &mut UiState, key: KeyEvent, deps: &RuntimeDeps) -> bool {
                     state.selected += 1;
                 }
             }
+            Focus::DailySummary => state.summary_scroll = state.summary_scroll.saturating_add(1),
             Focus::Inspector => state.scroll = state.scroll.saturating_sub(1),
             Focus::Input => {}
         },
-        KeyCode::PageUp => state.scroll = state.scroll.saturating_add(10),
-        KeyCode::PageDown => state.scroll = state.scroll.saturating_sub(10),
+        KeyCode::PageUp => match state.focus {
+            Focus::DailySummary => state.summary_scroll = state.summary_scroll.saturating_sub(10),
+            _ => state.scroll = state.scroll.saturating_add(10),
+        },
+        KeyCode::PageDown => match state.focus {
+            Focus::DailySummary => state.summary_scroll = state.summary_scroll.saturating_add(10),
+            _ => state.scroll = state.scroll.saturating_sub(10),
+        },
         KeyCode::Enter if matches!(state.focus, Focus::Input) => submit_goal(state, deps),
         KeyCode::Backspace if matches!(state.focus, Focus::Input) => {
             state.input.pop();
         }
         KeyCode::Char('u') if ctrl && matches!(state.focus, Focus::Input) => state.input.clear(),
         KeyCode::Char(ch) if matches!(state.focus, Focus::Input) => state.input.push(ch),
+        KeyCode::Char('r') if !matches!(state.focus, Focus::Input) => {
+            trigger_summary_refresh(state, deps, gmail, summary_tx);
+        }
+        KeyCode::Char('d') if !matches!(state.focus, Focus::Input) => {
+            state.show_summary = !state.show_summary;
+            if !state.show_summary && matches!(state.focus, Focus::DailySummary) {
+                state.focus = Focus::Inspector;
+            }
+        }
         KeyCode::Char('q') if !matches!(state.focus, Focus::Input) => return true,
         _ => {}
     }
@@ -281,6 +406,14 @@ impl UiState {
         self.modal_error.clear();
     }
 
+    fn upsert_local_summary(&mut self, row: DailySummaryRow) {
+        if let Some(existing) = self.summaries.iter_mut().find(|item| item.date == row.date) {
+            *existing = row;
+        } else {
+            self.summaries.insert(0, row);
+        }
+    }
+
     fn push_trace(&mut self, agent_id: &str, kind: &str, text: impl Into<String>) {
         self.traces.push(TraceLine {
             agent_id: agent_id.to_string(),
@@ -385,14 +518,14 @@ fn draw(frame: &mut Frame, state: &UiState) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(5),
+            Constraint::Min(8),
             Constraint::Length(3),
             Constraint::Length(1),
         ])
         .split(frame.area());
     let body = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
+        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(outer[0]);
     panes::render_agent_tree(
         frame,
@@ -403,15 +536,41 @@ fn draw(frame: &mut Frame, state: &UiState) {
         matches!(state.focus, Focus::Agents),
     );
     let selected_id = state.agents.get(state.selected).map(|agent| agent.id.as_str());
-    panes::render_inspector(
-        frame,
-        body[1],
-        &state.traces,
-        selected_id,
-        state.scroll,
-        matches!(state.focus, Focus::Inspector),
-        &state.model,
-    );
+    if state.show_summary {
+        let right = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+            .split(body[1]);
+        panes::render_daily_summary(
+            frame,
+            right[0],
+            &state.summaries,
+            state.summary_scroll,
+            state.summary_loading,
+            state.summary_status.as_deref(),
+            state.tick,
+            matches!(state.focus, Focus::DailySummary),
+        );
+        panes::render_inspector(
+            frame,
+            right[1],
+            &state.traces,
+            selected_id,
+            state.scroll,
+            matches!(state.focus, Focus::Inspector),
+            &state.model,
+        );
+    } else {
+        panes::render_inspector(
+            frame,
+            body[1],
+            &state.traces,
+            selected_id,
+            state.scroll,
+            matches!(state.focus, Focus::Inspector),
+            &state.model,
+        );
+    }
     let input = Paragraph::new(format!("> {}", state.input)).block(
         Block::default()
             .borders(Borders::ALL)
@@ -424,7 +583,7 @@ fn draw(frame: &mut Frame, state: &UiState) {
     );
     frame.render_widget(input, outer[1]);
     let help = if state.pending.is_empty() {
-        "Tab focus   Enter run   Up/Down select or scroll   y/e/n when a write is waiting   q quit"
+        "Tab focus   Enter run   Up/Down scroll   r refresh summary   d toggle summary   y/e/n approve   q quit"
     } else {
         "approval waiting: y approve   e edit JSON   n reject with a reason   Ctrl-S saves an edit"
     };

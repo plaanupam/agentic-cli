@@ -6,7 +6,7 @@ mod write;
 use std::sync::Arc;
 
 pub use auth::{login, logout, status};
-pub use client::GmailClient;
+pub use client::{GmailClient, GmailMessage};
 
 use crate::tools::ToolRegistry;
 

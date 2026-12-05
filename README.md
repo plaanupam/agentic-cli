@@ -105,12 +105,19 @@ cargo run --release -- tui
 agentic-cli
 ```
 
-Type a goal in the bottom bar and press Enter. The left pane lists the supervisor and any workers, with status and token counts. The right pane streams thoughts and tool calls for the selected agent.
+Type a goal in the bottom bar and press Enter. The left pane lists the supervisor and any workers, with status and token counts. On the right, the top pane lists daily email summaries (automatically refreshed on startup and saved in SQLite across days) and the bottom pane streams thoughts and tool calls for the selected agent.
 
 Headless one-shot, still with a prompt before any write:
 
 ```bash
 agentic-cli run summarize unread mail from today
+```
+
+Daily email summaries from the CLI:
+
+```bash
+agentic-cli summary --refresh
+agentic-cli summary --days 7
 ```
 
 Saved traces:
@@ -127,10 +134,12 @@ The session id is shown in the TUI startup line and at the start of a headless r
 
 | Key | Action |
 | --- | --- |
-| Tab | Move focus between the agent list, the trace, and the goal box |
+| Tab / Shift-Tab | Move focus between the agent list, daily summary, trace, and goal box |
 | Enter | Run the goal in the goal box |
-| Up / Down | Select an agent, or scroll the trace |
-| PgUp / PgDn | Scroll the trace |
+| Up / Down | Select an agent, or scroll the daily summary or trace |
+| PgUp / PgDn | Scroll the focused daily summary or trace |
+| r / Ctrl-R | Refresh today's daily email summary |
+| d | Toggle the daily email summary pane (when focus is not in the goal box) |
 | y | Approve the pending write |
 | e | Edit the write arguments as JSON |
 | Ctrl-S | Save the edited JSON and approve it |

@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -28,6 +29,14 @@ CREATE TABLE IF NOT EXISTS idempotency (
     result TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS daily_summaries (
+    date TEXT PRIMARY KEY,
+    email_count INTEGER NOT NULL,
+    unread_count INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    emails_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 ";
 
 pub struct Store {
@@ -47,6 +56,26 @@ pub struct EventRow {
     pub agent_id: String,
     pub kind: String,
     pub payload: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyEmailItem {
+    pub id: String,
+    pub from: String,
+    pub subject: String,
+    pub date: String,
+    pub unread: bool,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailySummaryRow {
+    pub date: String,
+    pub email_count: usize,
+    pub unread_count: usize,
+    pub summary: String,
+    pub emails: Vec<DailyEmailItem>,
+    pub updated_at: String,
 }
 
 impl Store {
@@ -185,6 +214,59 @@ impl Store {
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
+
+    pub fn upsert_daily_summary(&self, row: &DailySummaryRow) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        let emails_json = serde_json::to_string(&row.emails)?;
+        let updated_at = if row.updated_at.is_empty() {
+            now()
+        } else {
+            row.updated_at.clone()
+        };
+        conn.execute(
+            "INSERT INTO daily_summaries (date, email_count, unread_count, summary, emails_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(date) DO UPDATE SET
+               email_count = excluded.email_count,
+               unread_count = excluded.unread_count,
+               summary = excluded.summary,
+               emails_json = excluded.emails_json,
+               updated_at = excluded.updated_at",
+            params![
+                row.date,
+                row.email_count as i64,
+                row.unread_count as i64,
+                row.summary,
+                emails_json,
+                updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_daily_summaries(&self, limit: usize) -> anyhow::Result<Vec<DailySummaryRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT date, email_count, unread_count, summary, emails_json, updated_at
+             FROM daily_summaries
+             ORDER BY date DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| {
+            let emails_json: String = row.get(4)?;
+            let emails: Vec<DailyEmailItem> =
+                serde_json::from_str(&emails_json).unwrap_or_default();
+            Ok(DailySummaryRow {
+                date: row.get(0)?,
+                email_count: row.get::<_, i64>(1)?.max(0) as usize,
+                unread_count: row.get::<_, i64>(2)?.max(0) as usize,
+                summary: row.get(3)?,
+                emails,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
 }
 
 pub fn idempotency_key(session_id: &str, tool_name: &str, args: &Value) -> String {
@@ -242,6 +324,53 @@ mod tests {
         let events = store.events_for("s1").unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "spawned");
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn sqlite_round_trip_daily_summaries() {
+        let path = std::env::temp_dir().join(format!(
+            "agentic-cli-daily-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::open(&path.join("t.db")).unwrap();
+        let older = DailySummaryRow {
+            date: "2026-12-04".into(),
+            email_count: 1,
+            unread_count: 0,
+            summary: "- Yesterday digest".into(),
+            emails: vec![DailyEmailItem {
+                id: "m1".into(),
+                from: "Alex <alex@example.com>".into(),
+                subject: "Standup notes".into(),
+                date: "Thu, 4 Dec 2026".into(),
+                unread: false,
+                snippet: "Notes attached".into(),
+            }],
+            updated_at: "2026-12-04T18:00:00+00:00".into(),
+        };
+        let today = DailySummaryRow {
+            date: "2026-12-05".into(),
+            email_count: 2,
+            unread_count: 1,
+            summary: "- Today digest v1".into(),
+            emails: vec![],
+            updated_at: "2026-12-05T08:00:00+00:00".into(),
+        };
+        store.upsert_daily_summary(&older).unwrap();
+        store.upsert_daily_summary(&today).unwrap();
+
+        let mut today_v2 = today.clone();
+        today_v2.summary = "- Today digest v2".into();
+        store.upsert_daily_summary(&today_v2).unwrap();
+
+        let rows = store.recent_daily_summaries(7).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].date, "2026-12-05");
+        assert_eq!(rows[0].summary, "- Today digest v2");
+        assert_eq!(rows[1].date, "2026-12-04");
+        assert_eq!(rows[1].emails.len(), 1);
+        assert_eq!(rows[1].emails[0].subject, "Standup notes");
         let _ = std::fs::remove_dir_all(path);
     }
 }

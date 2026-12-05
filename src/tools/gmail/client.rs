@@ -47,6 +47,7 @@ pub struct GmailClient {
     http: reqwest::Client,
     auth: Option<GmailAuth>,
     secret_path: PathBuf,
+    api_base: String,
 }
 
 impl GmailClient {
@@ -59,10 +60,12 @@ impl GmailClient {
             .context("building Gmail HTTP client")?;
         let secret_path = config.client_secret_path();
         let auth = GmailAuth::from_config(config, http.clone())?;
+        let api_base = config.gmail.api_base_url.trim_end_matches('/').to_string();
         Ok(Self {
             http,
             auth,
             secret_path,
+            api_base,
         })
     }
 
@@ -74,13 +77,15 @@ impl GmailClient {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             auth: None,
             secret_path: PathBuf::from("missing"),
+            api_base: "https://gmail.googleapis.com".into(),
         }
     }
 
     pub async fn search(&self, query: &str, max_results: u32) -> anyhow::Result<Vec<GmailMessage>> {
         let max_results = max_results.clamp(1, 20);
         let url = format!(
-            "https://gmail.googleapis.com/gmail/v1/users/me/messages?q={}&maxResults={max_results}",
+            "{}/gmail/v1/users/me/messages?q={}&maxResults={max_results}",
+            self.api_base,
             urlencoding(query)
         );
         let listed = self.request(Method::GET, &url, None).await?;
@@ -93,7 +98,8 @@ impl GmailClient {
                 continue;
             };
             let url = format!(
-                "https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date"
+                "{}/gmail/v1/users/me/messages/{id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date",
+                self.api_base
             );
             let message = self.request(Method::GET, &url, None).await?;
             out.push(parse_message(&message));
@@ -103,7 +109,8 @@ impl GmailClient {
 
     pub async fn get_message(&self, id: &str) -> anyhow::Result<GmailMessage> {
         let url = format!(
-            "https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}?format=full"
+            "{}/gmail/v1/users/me/messages/{id}?format=full",
+            self.api_base
         );
         let message = self.request(Method::GET, &url, None).await?;
         let mut parsed = parse_message(&message);
@@ -118,7 +125,8 @@ impl GmailClient {
 
     pub async fn get_thread(&self, id: &str) -> anyhow::Result<(Vec<GmailMessage>, bool)> {
         let url = format!(
-            "https://gmail.googleapis.com/gmail/v1/users/me/threads/{id}?format=full"
+            "{}/gmail/v1/users/me/threads/{id}?format=full",
+            self.api_base
         );
         let thread = self.request(Method::GET, &url, None).await?;
         let messages = thread
@@ -136,13 +144,8 @@ impl GmailClient {
     }
 
     pub async fn list_labels(&self) -> anyhow::Result<Vec<GmailLabel>> {
-        let value = self
-            .request(
-                Method::GET,
-                "https://gmail.googleapis.com/gmail/v1/users/me/labels",
-                None,
-            )
-            .await?;
+        let url = format!("{}/gmail/v1/users/me/labels", self.api_base);
+        let value = self.request(Method::GET, &url, None).await?;
         let labels = value
             .get("labels")
             .and_then(|v| v.as_array())
@@ -172,13 +175,8 @@ impl GmailClient {
         if let Some(thread_id) = &message.thread_id {
             body["message"]["threadId"] = json!(thread_id);
         }
-        let value = self
-            .request(
-                Method::POST,
-                "https://gmail.googleapis.com/gmail/v1/users/me/drafts",
-                Some(&body),
-            )
-            .await?;
+        let url = format!("{}/gmail/v1/users/me/drafts", self.api_base);
+        let value = self.request(Method::POST, &url, Some(&body)).await?;
         let id = value
             .get("id")
             .and_then(|v| v.as_str())
@@ -192,13 +190,8 @@ impl GmailClient {
         if let Some(thread_id) = &message.thread_id {
             body["threadId"] = json!(thread_id);
         }
-        let value = self
-            .request(
-                Method::POST,
-                "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-                Some(&body),
-            )
-            .await?;
+        let url = format!("{}/gmail/v1/users/me/messages/send", self.api_base);
+        let value = self.request(Method::POST, &url, Some(&body)).await?;
         let id = value
             .get("id")
             .and_then(|v| v.as_str())
@@ -219,7 +212,7 @@ impl GmailClient {
         let value = self
             .request(
                 Method::POST,
-                &format!("https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}/modify"),
+                &format!("{}/gmail/v1/users/me/messages/{id}/modify", self.api_base),
                 Some(&body),
             )
             .await?;
@@ -234,7 +227,7 @@ impl GmailClient {
         let value = self
             .request(
                 Method::POST,
-                &format!("https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}/trash"),
+                &format!("{}/gmail/v1/users/me/messages/{id}/trash", self.api_base),
                 Some(&json!({})),
             )
             .await?;
@@ -247,7 +240,8 @@ impl GmailClient {
 
     async fn raw_body(&self, id: &str) -> anyhow::Result<Option<(bool, String)>> {
         let url = format!(
-            "https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}?format=raw"
+            "{}/gmail/v1/users/me/messages/{id}?format=raw",
+            self.api_base
         );
         let value = self.request(Method::GET, &url, None).await?;
         let Some(raw) = value.get("raw").and_then(|v| v.as_str()) else {

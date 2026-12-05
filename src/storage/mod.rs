@@ -1,3 +1,3 @@
 pub mod sqlite;
 
-pub use sqlite::{Store, idempotency_key};
+pub use sqlite::{DailyEmailItem, DailySummaryRow, Store, idempotency_key};

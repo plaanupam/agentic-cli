@@ -3,6 +3,7 @@ mod config;
 mod llm;
 mod policy;
 mod storage;
+mod summary;
 mod tools;
 mod tui;
 mod util;
@@ -67,6 +68,15 @@ enum Command {
         /// Session id, or "latest".
         session_id: Option<String>,
     },
+    /// Show saved daily email summaries, or refresh today's summary from Gmail.
+    Summary {
+        /// Fetch today's emails from Gmail and regenerate today's summary.
+        #[arg(long)]
+        refresh: bool,
+        /// Number of recent days to list.
+        #[arg(long, default_value_t = 7)]
+        days: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -91,6 +101,7 @@ struct Services {
     config: Config,
     llm: Arc<dyn LlmProvider>,
     store: Arc<Store>,
+    gmail: Arc<GmailClient>,
     tools: Arc<ToolRegistry>,
 }
 
@@ -102,11 +113,12 @@ impl Services {
         let store = Arc::new(Store::open(&config.sqlite_path())?);
         let llm = Arc::new(OpenAiCompatClient::new(&config.llm)?);
         let gmail = Arc::new(GmailClient::from_config(&config)?);
-        let tools = Arc::new(gmail::all_tools(gmail));
+        let tools = Arc::new(gmail::all_tools(Arc::clone(&gmail)));
         Ok(Self {
             config,
             llm,
             store,
+            gmail,
             tools,
         })
     }
@@ -180,6 +192,10 @@ async fn main() -> anyhow::Result<()> {
                     let services = Services::boot(loaded)?;
                     replay(&services.store, session_id.as_deref())?;
                 }
+                Command::Summary { refresh, days } => {
+                    let services = Services::boot(loaded)?;
+                    run_summary(&services, refresh, days).await?;
+                }
                 Command::Run { goal } => {
                     let services = Services::boot(loaded)?;
                     run_headless(services, goal.join(" ")).await?;
@@ -206,8 +222,46 @@ async fn run_tui(services: Services) -> anyhow::Result<()> {
     let (approvals, approval_rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let model = services.config.llm.orchestrator_model.clone();
+    let gmail = Arc::clone(&services.gmail);
     let deps = services.deps(events, approvals, session_id, cancel);
-    tui::run_with_approvals(deps, model, approval_rx, ui_rx).await
+    tui::run_with_approvals(deps, gmail, model, approval_rx, ui_rx).await
+}
+
+async fn run_summary(services: &Services, refresh: bool, days: usize) -> anyhow::Result<()> {
+    if refresh {
+        let date = summary::today_date();
+        let outcome = summary::refresh_daily_summary(
+            services.gmail.as_ref(),
+            services.llm.as_ref(),
+            &services.config.llm.worker_model,
+            services.store.as_ref(),
+            &date,
+        )
+        .await?;
+        if let Some(warning) = outcome.warning {
+            eprintln!("warning: {warning}");
+        }
+    }
+    let rows = services.store.recent_daily_summaries(days.max(1))?;
+    if rows.is_empty() {
+        println!("No daily summaries saved yet. Run `agentic-cli summary --refresh` to generate today's summary.");
+        return Ok(());
+    }
+    for (idx, row) in rows.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        println!(
+            "=== {} ({} emails, {} unread) ===",
+            row.date, row.email_count, row.unread_count
+        );
+        println!("{}", row.summary);
+        for email in &row.emails {
+            let tag = if email.unread { "[UNREAD]" } else { "[READ]  " };
+            println!("  {tag} {} — {}", summary::short_sender(&email.from), email.subject);
+        }
+    }
+    Ok(())
 }
 
 async fn run_headless(services: Services, goal: String) -> anyhow::Result<()> {
