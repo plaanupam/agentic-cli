@@ -105,7 +105,7 @@ cargo run --release -- tui
 agentic-cli
 ```
 
-Type a goal in the bottom bar and press Enter. The left pane lists the supervisor and any workers, with status and token counts. On the right, the top pane lists daily email summaries (automatically refreshed on startup and saved in SQLite across days) and the bottom pane streams thoughts and tool calls for the selected agent.
+Type a goal in the bottom bar and press Enter. The left pane lists the supervisor and any workers, with status and token counts. On the right, the top pane lists daily email summaries grouped by date and category (with clickable category filter chips, automatically refreshed on startup and saved in SQLite across days) and the bottom pane streams thoughts and tool calls for the selected agent.
 
 Headless one-shot, still with a prompt before any write:
 
@@ -118,6 +118,7 @@ Daily email summaries from the CLI:
 ```bash
 agentic-cli summary --refresh
 agentic-cli summary --days 7
+agentic-cli summary --category Finance
 ```
 
 Saved traces:
@@ -137,6 +138,7 @@ The session id is shown in the TUI startup line and at the start of a headless r
 | Tab / Shift-Tab | Move focus between the agent list, daily summary, trace, and goal box |
 | Enter | Run the goal in the goal box |
 | Up / Down | Select an agent, or scroll the daily summary or trace |
+| Left / Right / Click | Filter daily summary by category (click a category chip or header, or press `0`/`a` for All) |
 | PgUp / PgDn | Scroll the focused daily summary or trace |
 | r / Ctrl-R | Refresh today's daily email summary |
 | d | Toggle the daily email summary pane (when focus is not in the goal box) |

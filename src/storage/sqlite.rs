@@ -66,6 +66,8 @@ pub struct DailyEmailItem {
     pub date: String,
     pub unread: bool,
     pub snippet: String,
+    #[serde(default)]
+    pub category: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +348,7 @@ mod tests {
                 date: "Thu, 4 Dec 2026".into(),
                 unread: false,
                 snippet: "Notes attached".into(),
+                category: "Work".into(),
             }],
             updated_at: "2026-12-04T18:00:00+00:00".into(),
         };
@@ -371,6 +374,7 @@ mod tests {
         assert_eq!(rows[1].date, "2026-12-04");
         assert_eq!(rows[1].emails.len(), 1);
         assert_eq!(rows[1].emails[0].subject, "Standup notes");
+        assert_eq!(rows[1].emails[0].category, "Work");
         let _ = std::fs::remove_dir_all(path);
     }
 }
